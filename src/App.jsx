@@ -175,8 +175,16 @@ export default function App() {
 
   // Live Ambulances State
   const [ambulances, setAmbulances] = useState(INITIAL_AMBULANCES);
-  const [dispatchTarget, setDispatchTarget] = useState(null); // { ambulance, countdown }
-  const [dispatchTimer, setDispatchTimer] = useState(null);
+
+  // ADVANCED ROAD ROUTING & LIVE MOVEMENT DISPATCH
+  const [isDispatching, setIsDispatching] = useState(false);
+  const [dispatchAmbulance, setDispatchAmbulance] = useState(null);
+  const [dispatchRoute, setDispatchRoute] = useState([]);
+  const [dispatchRouteIndex, setDispatchRouteIndex] = useState(0);
+  const [dispatchAmbulanceCoords, setDispatchAmbulanceCoords] = useState(null);
+  const [dispatchEta, setDispatchEta] = useState(0);
+  const [dispatchDistance, setDispatchDistance] = useState(0);
+  const [arrivalBanner, setArrivalBanner] = useState(null);
 
   // General App Utilities
   const [currentTime, setCurrentTime] = useState(new Date());
@@ -190,10 +198,10 @@ export default function App() {
   ]);
 
   // Leaflet Map Refs
-  const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markersGroupRef = useRef(null);
   const routeLineRef = useRef(null);
+  const dispatchMarkerRef = useRef(null);
 
   // Sound Synth Generator (Alert beeps)
   const playBeep = (freq, duration, type = "sine") => {
@@ -228,6 +236,45 @@ export default function App() {
               Math.sin(dLon / 2) * Math.sin(dLon / 2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
+  };
+
+  // Real road route fetcher (Try OSRM public API, fall back to zigzag mock)
+  const fetchRoute = async (start, end) => {
+    const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("OSRM Routing API failed");
+    const data = await response.json();
+    if (data.routes && data.routes.length > 0) {
+      // GeoJSON has coordinates in [lng, lat], map to [lat, lng] for Leaflet
+      const coords = data.routes[0].geometry.coordinates.map(coord => [coord[1], coord[0]]);
+      return {
+        coordinates: coords,
+        distance: data.routes[0].distance / 1000, // meters to km
+        duration: data.routes[0].duration / 60 // seconds to mins
+      };
+    }
+    throw new Error("No route coordinates returned");
+  };
+
+  // Mock road coordinates generator (Zigzag noise overlay)
+  const generateMockRoadRoute = (start, end) => {
+    const coords = [];
+    const steps = 24;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      let lat = start[0] + (end[0] - start[0]) * t;
+      let lng = start[1] + (end[1] - start[1]) * t;
+      
+      // Inject turns/zigzag noise
+      if (i > 0 && i < steps) {
+        const angle = t * Math.PI * 6; // 3 complete turns
+        const amplitude = 0.0016; 
+        lat += Math.sin(angle) * amplitude;
+        lng += Math.cos(angle) * amplitude;
+      }
+      coords.push([lat, lng]);
+    }
+    return coords;
   };
 
   // Clock Update & Live Feed Simulator
@@ -372,6 +419,8 @@ export default function App() {
   // Status auto-refresh for ambulances (Every 30 seconds)
   useEffect(() => {
     const ambulanceTimer = setInterval(() => {
+      if (isDispatching) return; // Keep dispatched active status lock intact
+      
       setAmbulances(prev => 
         prev.map(amb => {
           const rand = Math.random();
@@ -402,7 +451,7 @@ export default function App() {
     }, 30000);
 
     return () => clearInterval(ambulanceTimer);
-  }, []);
+  }, [isDispatching]);
 
   // Dynamic status counters for Donut Chart
   const getAmbulanceStats = () => {
@@ -417,44 +466,123 @@ export default function App() {
     ];
   };
 
-  // Dispatch simulation trigger
-  const dispatchAmbulance = () => {
+  // ==========================================
+  // DISPATCH AUTOMATION & ROAD ANIMATION LOOP
+  // ==========================================
+  const triggerAmbulanceDispatch = () => {
+    if (isDispatching) return;
+    
     playBeep(800, 0.15, "triangle");
     setTimeout(() => playBeep(1200, 0.2, "sine"), 80);
 
-    // Find closest Available ambulance
+    // Find nearest available ambulance
     const available = ambulances.filter(a => a.status === "Available");
     if (available.length === 0) {
-      alert("No ambulances currently Available. Alerting national trauma dispatch standard backup.");
+      alert("No ambulances currently Available. Alerting national backup.");
       return;
     }
     
-    // Sort available by distance
     available.sort((a, b) => a.distance - b.distance);
     const target = available[0];
     
-    let time = 5; // 5 seconds visual countdown for realistic feel
-    setDispatchTarget({ ambulance: target, countdown: time });
-    
-    // Temporarily mark ambulance as On Call
+    const startCoords = nearestHospital 
+      ? [nearestHospital.lat, nearestHospital.lng] 
+      : [userCoords[0] + 0.008, userCoords[1] - 0.012];
+    const endCoords = userCoords;
+
+    setIsDispatching(true);
+    setDispatchAmbulance(target);
+    setArrivalBanner(null);
+
+    // Set ambulance to On Call immediately
     setAmbulances(prev => 
-      prev.map(a => a.id === target.id ? { ...a, status: "On Call", eta: time + 2 } : a)
+      prev.map(a => a.id === target.id ? { ...a, status: "On Call" } : a)
     );
 
-    const timer = setInterval(() => {
-      time -= 1;
-      if (time <= 0) {
-        clearInterval(timer);
-        setDispatchTarget(prev => prev ? { ...prev, countdown: 0 } : null);
-        playBeep(1000, 0.5, "sine");
-      } else {
-        setDispatchTarget(prev => prev ? { ...prev, countdown: time } : null);
-        playBeep(900, 0.05);
-      }
-    }, 1000);
-
-    setDispatchTimer(timer);
+    // Fetch real road route or fall back to zigzag mock
+    fetchRoute(startCoords, endCoords)
+      .then(route => {
+        setDispatchRoute(route.coordinates);
+        setDispatchRouteIndex(0);
+        setDispatchAmbulanceCoords(route.coordinates[0]);
+        setDispatchEta(Math.ceil(route.duration));
+        setDispatchDistance(route.distance);
+        
+        const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setLiveLogs(prev => [`[${ts}] En-route GPS locked. True Driving distance: ${route.distance.toFixed(1)} km.`, ...prev]);
+      })
+      .catch(err => {
+        console.warn("Routing API failed, loading zigzag backup:", err);
+        const backupCoords = generateMockRoadRoute(startCoords, endCoords);
+        const dist = getDistance(startCoords[0], startCoords[1], endCoords[0], endCoords[1]) * 1.28; // curve overhead
+        setDispatchRoute(backupCoords);
+        setDispatchRouteIndex(0);
+        setDispatchAmbulanceCoords(backupCoords[0]);
+        setDispatchEta(Math.ceil(dist * 2.2 + 2)); 
+        setDispatchDistance(dist);
+        
+        const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setLiveLogs(prev => [`[${ts}] Sat-link proxy active. Local backup road route loaded.`, ...prev]);
+      });
   };
+
+  // Smooth movement interval controller
+  useEffect(() => {
+    if (!isDispatching || dispatchRoute.length === 0) return;
+
+    const interval = setInterval(() => {
+      setDispatchRouteIndex(prev => {
+        const next = prev + 1;
+        if (next >= dispatchRoute.length) {
+          clearInterval(interval);
+          
+          // Arrived!
+          setIsDispatching(false);
+          setArrivalBanner(`🚑 ${dispatchAmbulance.id} (${dispatchAmbulance.driver}) has arrived at your location!`);
+          playBeep(1200, 0.6, "sine");
+          
+          // Update ambulance card states
+          setAmbulances(prevAmbs => 
+            prevAmbs.map(a => a.id === dispatchAmbulance.id ? { ...a, status: "Available", distance: 0, eta: 0 } : a)
+          );
+
+          // Clear routes
+          setDispatchRoute([]);
+          setDispatchAmbulanceCoords(null);
+
+          // Dismiss banner in 10s
+          setTimeout(() => setArrivalBanner(null), 10000);
+          return prev;
+        }
+
+        const nextCoords = dispatchRoute[next];
+        setDispatchAmbulanceCoords(nextCoords);
+
+        // Linear ratio simulation for smooth countdown of ETA and Distance
+        const ratio = (dispatchRoute.length - next) / dispatchRoute.length;
+        const initialEta = Math.ceil(dispatchDistance * 2.2 + 2);
+        
+        const currentEta = Math.max(1, Math.ceil(initialEta * ratio));
+        const currentDist = Math.max(0, dispatchDistance * ratio);
+
+        setDispatchEta(currentEta);
+        setDispatchDistance(currentDist);
+
+        // Keep local ambulance card updated
+        setAmbulances(prevAmbs => 
+          prevAmbs.map(a => a.id === dispatchAmbulance.id ? { 
+            ...a, 
+            distance: parseFloat(currentDist.toFixed(1)),
+            eta: currentEta
+          } : a)
+        );
+
+        return next;
+      });
+    }, 1200); // Drives a step along the road every 1.2s
+
+    return () => clearInterval(interval);
+  }, [isDispatching, dispatchRoute, dispatchDistance, dispatchAmbulance]);
 
   // Urgency theme modifiers
   const handleUrgencyChange = (level) => {
@@ -520,8 +648,10 @@ export default function App() {
       mapInstanceRef.current = map;
       markersGroupRef.current = window.L.layerGroup().addTo(map);
     } else {
-      // 2. Pan existing map to synchronized user coordinates
-      mapInstanceRef.current.setView(userCoords, 14);
+      // 2. Pan existing map to synchronized user coordinates (unless currently tracking dispatch)
+      if (!isDispatching) {
+        mapInstanceRef.current.setView(userCoords, 14);
+      }
     }
 
     const map = mapInstanceRef.current;
@@ -578,7 +708,7 @@ export default function App() {
             ${f.services.slice(0, 3).map(s => `<span class="text-[8px] font-mono font-bold bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded">${s}</span>`).join('')}
           </div>
           <a href="https://www.google.com/maps/dir/?api=1&destination=${f.lat},${f.lng}" target="_blank" rel="noopener noreferrer" class="block text-center text-[11px] font-mono font-bold bg-red-600 hover:bg-red-500 text-white py-1.5 rounded-lg transition-all">
-            🧭 GOOGLE MAPS NAVIGATION
+            🧭 GOOGLE MAPS DIRECTIONS
           </a>
         </div>
       `;
@@ -592,8 +722,8 @@ export default function App() {
         });
     });
 
-    // 5. Draw polyline to nearest hospital
-    if (nearestHospital) {
+    // 5. Draw polyline to nearest hospital (When not actively dispatching)
+    if (nearestHospital && !isDispatching) {
       const nearestCoords = [nearestHospital.lat, nearestHospital.lng];
       const routeLine = window.L.polyline([userCoords, nearestCoords], {
         color: '#10b981',
@@ -605,7 +735,55 @@ export default function App() {
       routeLineRef.current = routeLine;
     }
 
-  }, [userCoords, filteredFacilities, nearestHospital]);
+    // 6. DRAW REAL ROAD ROUTE & ANIMAED AMBULANCE MARKER
+    if (isDispatching && dispatchRoute.length > 0) {
+      // Draw actual road line
+      const roadLine = window.L.polyline(dispatchRoute, {
+        color: '#10b981', // green
+        weight: 5,
+        opacity: 0.9,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }).addTo(map);
+
+      routeLineRef.current = roadLine;
+
+      // Draw moving ambulance
+      if (dispatchAmbulanceCoords) {
+        const ambIcon = window.L.divIcon({
+          className: 'custom-dispatch-ambulance-marker',
+          html: `
+            <div class="flex items-center justify-center w-10 h-10 rounded-full bg-red-600 border-2 border-white text-lg shadow-2xl animate-pulse shadow-red-950/60 ring-2 ring-red-500/30">
+              🚑
+            </div>
+          `,
+          iconSize: [40, 40],
+          iconAnchor: [20, 20]
+        });
+
+        const popupText = `
+          <div class="p-2 text-left w-48 font-sans">
+            <div class="flex items-center gap-1.5 mb-1 text-slate-100">
+              <strong class="text-xs font-bold font-mono">🚑 DISPATCHED: ${dispatchAmbulance.id}</strong>
+            </div>
+            <p class="text-[10px] text-slate-450 font-mono">Driver: ${dispatchAmbulance.driver}</p>
+            <div class="pt-1.5 mt-1.5 border-t border-slate-800 text-[10px] font-mono leading-relaxed">
+              ETA: <span class="text-emerald-400 font-bold">${dispatchEta} mins</span><br/>
+              Dist: <span class="text-slate-200 font-bold">${dispatchDistance.toFixed(1)} km</span>
+            </div>
+          </div>
+        `;
+
+        const ambMarker = window.L.marker(dispatchAmbulanceCoords, { icon: ambIcon })
+          .addTo(markersGroup)
+          .bindPopup(popupText);
+        
+        // Auto-open dispatch popup as it moves for a premium feel
+        ambMarker.openPopup();
+      }
+    }
+
+  }, [userCoords, filteredFacilities, nearestHospital, isDispatching, dispatchRoute, dispatchAmbulanceCoords, dispatchEta, dispatchDistance]);
 
   // Adjust Leaflet sizes when fullscreen expands or shrinks
   useEffect(() => {
@@ -690,6 +868,26 @@ export default function App() {
             className="text-[10px] uppercase font-mono tracking-wider border border-red-600/30 px-2 py-0.5 rounded hover:bg-red-900/60 hidden sm:block cursor-pointer"
           >
             DEACTIVATE
+          </button>
+        </div>
+      )}
+
+      {/* ==========================================
+          🚑 DISPATCH GREEN ARRIVAL BANNER
+          ========================================== */}
+      {arrivalBanner && (
+        <div className="bg-emerald-950/90 border-b border-emerald-500 text-emerald-200 px-4 py-3.5 text-sm flex items-center justify-between animate-bounce shadow-xl z-40">
+          <div className="flex items-center gap-2.5 mx-auto">
+            <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 animate-pulse" />
+            <span className="font-bold font-sans tracking-wide">
+              {arrivalBanner}
+            </span>
+          </div>
+          <button 
+            onClick={() => setArrivalBanner(null)}
+            className="text-xs font-mono border border-emerald-500/30 px-2.5 py-1 rounded hover:bg-emerald-900/60 cursor-pointer uppercase tracking-wider font-bold"
+          >
+            DISMISS
           </button>
         </div>
       )}
@@ -860,7 +1058,7 @@ export default function App() {
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center mb-4 bg-[#070b15]/60 border border-slate-850 p-3 rounded-2xl">
                 
                 <div className="sm:col-span-6 h-28 flex items-center justify-center">
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
                     <PieChart>
                       <Pie
                         data={getAmbulanceStats()}
@@ -942,10 +1140,16 @@ export default function App() {
 
               {/* Dispatch Action */}
               <button
-                onClick={dispatchAmbulance}
-                className="w-full mt-4 py-2.5 rounded-xl font-mono font-bold text-xs bg-red-600 hover:bg-red-500 text-white transition-all shadow-md shadow-red-950/20 flex items-center justify-center gap-2 cursor-pointer animate-pulse-red"
+                onClick={triggerAmbulanceDispatch}
+                disabled={isDispatching}
+                className={`w-full mt-4 py-2.5 rounded-xl font-mono font-bold text-xs transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer ${
+                  isDispatching 
+                    ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed" 
+                    : "bg-red-600 hover:bg-red-500 text-white shadow-red-950/20 animate-pulse-red"
+                }`}
               >
-                <Navigation className="w-3.5 h-3.5" /> DISPATCH NEAREST UNIT
+                <Navigation className="w-3.5 h-3.5 animate-spin-slow" /> 
+                {isDispatching ? "AMBULANCE EN-ROUTE..." : "DISPATCH NEAREST UNIT"}
               </button>
 
             </div>
@@ -1081,8 +1285,8 @@ export default function App() {
                 </button>
               </div>
 
-              {/* HUD statistics card overlay on Map */}
-              {nearestHospital && (
+              {/* HUD statistics card overlay on Map (Google Maps floating style) */}
+              {!isDispatching && nearestHospital && (
                 <div className="absolute bottom-4 left-4 z-[1000] bg-slate-950/90 border border-slate-800 p-3 sm:p-4 rounded-2xl shadow-2xl max-w-xs text-left backdrop-blur-md hidden sm:block">
                   <span className="block text-[9px] font-mono text-emerald-400 uppercase tracking-widest font-bold mb-1 flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" /> Optimal Routing Identified
@@ -1091,7 +1295,7 @@ export default function App() {
                     {nearestHospital.name}
                   </h4>
                   <p className="text-[10px] font-mono text-slate-450 mt-1">
-                    ETA: {Math.ceil(nearestHospital.distance * 2 + 3)} min | Distance: {nearestHospital.distance} km
+                    ETA: {Math.ceil(nearestHospital.distance * 2.2 + 2)} min | Distance: {nearestHospital.distance} km
                   </p>
                   <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-850">
                     <a
@@ -1102,6 +1306,42 @@ export default function App() {
                     >
                       Bypass google maps directions <ArrowRight className="w-3 h-3 text-red-400 animate-pulse" />
                     </a>
+                  </div>
+                </div>
+              )}
+
+              {/* 🚑 ACTIVEROUTE GOOGLE-MAPS FLOATING POPUP OVERLAY */}
+              {isDispatching && dispatchAmbulance && (
+                <div className="absolute bottom-4 left-4 z-[1000] bg-slate-950/95 border border-red-500/40 p-4 rounded-2xl shadow-2xl max-w-sm text-left backdrop-blur-md w-72 sm:w-80 transition-all duration-300">
+                  <div className="flex items-center gap-3 mb-2.5">
+                    <div className="w-9 h-9 rounded-full bg-red-600/10 border border-red-500/20 flex items-center justify-center animate-bounce">
+                      <span className="text-xl">🚑</span>
+                    </div>
+                    <div>
+                      <h4 className="text-[9px] font-mono font-bold text-red-500 uppercase tracking-widest">SATELLITE LIVE TRACKING</h4>
+                      <h3 className="text-xs sm:text-sm font-bold text-slate-100 font-sans">{dispatchAmbulance.id} ({dispatchAmbulance.driver})</h3>
+                    </div>
+                  </div>
+                  
+                  <div className="grid grid-cols-2 gap-3.5 my-3 border-t border-b border-slate-800/80 py-2.5 font-mono text-[11px]">
+                    <div>
+                      <span className="text-slate-400 uppercase tracking-wider block text-[8px]">ETA TO USER</span>
+                      <span className="text-emerald-400 font-bold text-base">{dispatchEta} mins</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 uppercase tracking-wider block text-[8px]">DIST REMAINING</span>
+                      <span className="text-slate-100 font-bold text-base">{dispatchDistance.toFixed(1)} km</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                    </span>
+                    <span className="text-[10px] font-mono text-emerald-400 animate-pulse-live uppercase tracking-wider font-semibold">
+                      En-route: Responding in emergency
+                    </span>
                   </div>
                 </div>
               )}
@@ -1265,7 +1505,7 @@ export default function App() {
       {/* ==========================================
           🆘 PERSISTENT QUICK ACCESS BOTTOM HELPLINES SPEED-DIAL BOARD
           ========================================== */}
-      <footer className="fixed bottom-0 left-0 right-0 bg-[#070b16]/98 border-t-2 border-red-650 backdrop-blur-md px-4 py-3.5 z-40 shadow-2xl flex flex-col md:flex-row items-center justify-between gap-4 select-none">
+      <footer className="fixed bottom-0 left-0 right-0 bg-[#070b16]/98 border-t-2 border-red-650 backdrop-blur-md px-4 py-3.5 z-45 shadow-2xl flex flex-col md:flex-row items-center justify-between gap-4 select-none">
         
         <div className="flex items-center gap-3 text-left">
           <div className="w-9 h-9 rounded-full bg-red-600/10 flex items-center justify-center border border-red-500/20 animate-pulse hidden sm:flex">
@@ -1315,57 +1555,6 @@ export default function App() {
         </div>
 
       </footer>
-
-      {/* ==========================================
-          DISPATCH NEAREST UNIT COUNTDOWN MODAL
-          ========================================== */}
-      {dispatchTarget && (
-        <div className="fixed inset-0 z-[2000] bg-slate-950/90 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-[#080d1a] border border-red-500 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center relative overflow-hidden shadow-2xl">
-            <div className="absolute top-0 right-0 w-32 h-32 bg-red-600/5 rounded-full blur-2xl"></div>
-            
-            <div className="w-16 h-16 rounded-full bg-red-600/10 flex items-center justify-center border border-red-500/30 mx-auto mb-4 animate-ping">
-              <Truck className="w-8 h-8 text-red-500" />
-            </div>
-
-            <span className="text-[10px] font-mono tracking-widest text-red-400 block uppercase">
-              ENCRYPTED SAT-LINK AMBULANCE DISPATCH
-            </span>
-
-            <h3 className="text-lg font-bold text-slate-100 mt-2 mb-1">Ambulance {dispatchTarget.ambulance.id} dispatched!</h3>
-            <p className="text-sm font-mono text-slate-400 tracking-wide">Target Crew: {dispatchTarget.ambulance.driver}</p>
-            
-            {dispatchTarget.countdown > 0 ? (
-              <div className="my-6">
-                <div className="w-12 h-12 rounded-full border-4 border-red-500 border-t-transparent animate-spin mx-auto mb-3"></div>
-                <p className="text-xs font-mono text-slate-450">
-                  Synchronizing GPS telemetry and traffic data: <strong className="text-red-400">{dispatchTarget.countdown}s</strong>...
-                </p>
-              </div>
-            ) : (
-              <div className="my-6 py-2">
-                <span className="text-xs font-mono font-bold bg-emerald-500/10 border border-emerald-500/20 text-emerald-450 px-3.5 py-1.5 rounded-full uppercase tracking-wider animate-pulse inline-flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4" /> Connected & Streaming GPS location data
-                </span>
-                <p className="text-xs text-slate-400 font-sans mt-3">
-                  ETA: <strong className="text-red-400">{dispatchTarget.ambulance.eta} minutes</strong> to arrival. Stay on line.
-                </p>
-              </div>
-            )}
-
-            <button
-              onClick={() => {
-                clearInterval(dispatchTimer);
-                setDispatchTarget(null);
-                playBeep(300, 0.2);
-              }}
-              className="w-full text-xs font-mono font-bold bg-slate-950 border border-slate-800 hover:bg-slate-900 text-slate-350 py-3 rounded-2xl transition-all cursor-pointer uppercase tracking-wider"
-            >
-              DISMISS DISPATCH OVERLAY
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* ==========================================
           SIMULATED EMERGENCY TELEPHONY CALLING MODAL
