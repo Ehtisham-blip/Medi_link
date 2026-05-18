@@ -219,10 +219,15 @@ export default function App() {
   });
   const [silentMode, setSilentMode] = useState(false); // Covert mode for Police security
 
-  // Leaflet Map Refs
-  const mapInstanceRef = useRef(null);
-  const markersGroupRef = useRef(null);
-  const routeLineRef = useRef(null);
+  // Leaflet Map Refs (Dispatcher Map)
+  const dispatcherMapRef = useRef(null);
+  const dispatcherMarkersRef = useRef(null);
+  const dispatcherRouteLineRef = useRef(null);
+
+  // Leaflet Map Refs (Citizen Map)
+  const citizenMapRef = useRef(null);
+  const citizenMarkersRef = useRef(null);
+  const citizenRouteLineRef = useRef(null);
 
   // Sound Synth Generator (Alert beeps)
   const playBeep = (freq, duration, type = "sine") => {
@@ -734,8 +739,8 @@ export default function App() {
     playBeep(980, 0.15, "triangle");
     
     // Force center Leaflet map to the incident coordinates
-    if (mapInstanceRef.current && dispatcherActiveAlert.coords) {
-      mapInstanceRef.current.setView(dispatcherActiveAlert.coords, 15);
+    if (dispatcherMapRef.current && dispatcherActiveAlert.coords) {
+      dispatcherMapRef.current.setView(dispatcherActiveAlert.coords, 15);
     }
     
     // Auto trigger road routing dispatch immediately
@@ -754,43 +759,55 @@ export default function App() {
     setArrivalBanner(null);
   };
 
-  // LEAFLET MAP RENDER & SYNC EFFECTS
+  // ==========================================
+  // DISPATCHER LEAFLET MAP LIFECYCLE
+  // ==========================================
   useEffect(() => {
-    if (!window.L || !userCoords) return;
+    if (currentPortal !== "dispatcher" || viewMode !== "map" || !window.L || !userCoords) return;
+    
+    const container = document.getElementById("dispatcher-map");
+    if (!container) return;
 
-    // 1. Initialize Map Object if missing
-    if (!mapInstanceRef.current) {
-      const map = window.L.map('leaflet-map', {
-        zoomControl: true,
-        fadeAnimation: true
-      }).setView(userCoords, 14);
+    // Initialize Map Object
+    const map = window.L.map('dispatcher-map', {
+      zoomControl: true,
+      fadeAnimation: true
+    }).setView(userCoords, 14);
 
-      // Add CartoDB Dark Matter tile layer
-      window.L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        maxZoom: 19,
-        attribution: '© OpenStreetMap, © CartoDB'
-      }).addTo(map);
+    // Add CartoDB Dark Matter tile layer
+    window.L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      maxZoom: 19,
+      attribution: '© OpenStreetMap, © CartoDB'
+    }).addTo(map);
 
-      mapInstanceRef.current = map;
-      markersGroupRef.current = window.L.layerGroup().addTo(map);
-    } else {
-      // 2. Pan existing map to synchronized user coordinates (unless currently tracking dispatch)
-      if (!isDispatching) {
-        mapInstanceRef.current.setView(userCoords, 14);
+    const markersGroup = window.L.layerGroup().addTo(map);
+    dispatcherMapRef.current = map;
+    dispatcherMarkersRef.current = markersGroup;
+
+    return () => {
+      if (dispatcherMapRef.current) {
+        dispatcherMapRef.current.remove();
+        dispatcherMapRef.current = null;
+        dispatcherMarkersRef.current = null;
+        dispatcherRouteLineRef.current = null;
       }
-    }
+    };
+  }, [currentPortal, viewMode, userCoords]);
 
-    const map = mapInstanceRef.current;
-    const markersGroup = markersGroupRef.current;
+  // Synchronize Markers & Lines on Dispatcher Map
+  useEffect(() => {
+    const map = dispatcherMapRef.current;
+    const markersGroup = dispatcherMarkersRef.current;
+    if (!map || !markersGroup) return;
 
-    // Clear old layers
+    // Clear old marker/line layers
     markersGroup.clearLayers();
-    if (routeLineRef.current) {
-      map.removeLayer(routeLineRef.current);
-      routeLineRef.current = null;
+    if (dispatcherRouteLineRef.current) {
+      map.removeLayer(dispatcherRouteLineRef.current);
+      dispatcherRouteLineRef.current = null;
     }
 
-    // 3. User pulsing blue marker
+    // 1. User pulsing blue marker
     const userDivIcon = window.L.divIcon({
       className: 'pulsing-blue-dot-container',
       html: '<div class="pulsing-blue-dot"></div>',
@@ -802,7 +819,7 @@ export default function App() {
       .addTo(markersGroup)
       .bindPopup(`<div class="p-1.5 text-center text-slate-100 font-sans font-bold">📍 You are here</div>`);
 
-    // 4. Render Hospitals as markers
+    // 2. Render Clinics/Hospitals as markers
     filteredFacilities.forEach(f => {
       const isNearest = nearestHospital && f.id === nearestHospital.id;
       
@@ -848,7 +865,7 @@ export default function App() {
         });
     });
 
-    // 5. Draw polyline to nearest hospital (When not actively dispatching)
+    // 3. Draw polyline to nearest hospital (When not actively dispatching)
     if (nearestHospital && !isDispatching) {
       const nearestCoords = [nearestHospital.lat, nearestHospital.lng];
       const routeLine = window.L.polyline([userCoords, nearestCoords], {
@@ -858,10 +875,10 @@ export default function App() {
         opacity: 0.8
       }).addTo(map);
 
-      routeLineRef.current = routeLine;
+      dispatcherRouteLineRef.current = routeLine;
     }
 
-    // 6. DRAW REAL ROAD ROUTE & ANIMAED AMBULANCE MARKER
+    // 4. DRAW REAL ROAD ROUTE & ANIMATED AMBULANCE MARKER
     if (isDispatching && dispatchRoute.length > 0) {
       // Draw actual road line
       const roadLine = window.L.polyline(dispatchRoute, {
@@ -872,7 +889,7 @@ export default function App() {
         lineJoin: 'round'
       }).addTo(map);
 
-      routeLineRef.current = roadLine;
+      dispatcherRouteLineRef.current = roadLine;
 
       // Draw moving ambulance
       if (dispatchAmbulanceCoords) {
@@ -904,18 +921,133 @@ export default function App() {
           .addTo(markersGroup)
           .bindPopup(popupText);
         
-        // Auto-open dispatch popup as it moves for a premium feel
+        // Auto-open dispatch popup as it moves
         ambMarker.openPopup();
       }
     }
-
   }, [userCoords, filteredFacilities, nearestHospital, isDispatching, dispatchRoute, dispatchAmbulanceCoords, dispatchEta, dispatchDistance]);
+
+
+  // ==========================================
+  // CITIZEN LEAFLET MAP LIFECYCLE
+  // ==========================================
+  useEffect(() => {
+    if (currentPortal !== "citizen" || !citizenIncident || !window.L || !userCoords) return;
+
+    const container = document.getElementById("citizen-map");
+    if (!container) return;
+
+    // Initialize Map Object
+    const map = window.L.map('citizen-map', {
+      zoomControl: true,
+      fadeAnimation: true
+    }).setView(userCoords, 14);
+
+    // Add CartoDB Dark Matter tile layer
+    window.L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      maxZoom: 19,
+      attribution: '© OpenStreetMap, © CartoDB'
+    }).addTo(map);
+
+    const markersGroup = window.L.layerGroup().addTo(map);
+    citizenMapRef.current = map;
+    citizenMarkersRef.current = markersGroup;
+
+    return () => {
+      if (citizenMapRef.current) {
+        citizenMapRef.current.remove();
+        citizenMapRef.current = null;
+        citizenMarkersRef.current = null;
+        citizenRouteLineRef.current = null;
+      }
+    };
+  }, [currentPortal, citizenIncident, userCoords]);
+
+  // Synchronize Markers & Lines on Citizen Map
+  useEffect(() => {
+    const map = citizenMapRef.current;
+    const markersGroup = citizenMarkersRef.current;
+    if (!map || !markersGroup) return;
+
+    // Clear old marker/line layers
+    markersGroup.clearLayers();
+    if (citizenRouteLineRef.current) {
+      map.removeLayer(citizenRouteLineRef.current);
+      citizenRouteLineRef.current = null;
+    }
+
+    // 1. User pulsing distress location marker
+    const userDivIcon = window.L.divIcon({
+      className: 'pulsing-blue-dot-container',
+      html: '<div class="pulsing-blue-dot"></div>',
+      iconSize: [20, 20],
+      iconAnchor: [10, 10]
+    });
+
+    window.L.marker(userCoords, { icon: userDivIcon })
+      .addTo(markersGroup)
+      .bindPopup(`<div class="p-1.5 text-center text-slate-100 font-sans font-bold">📍 Your Distress Location</div>`);
+
+    // 2. DRAW REAL ROAD ROUTE & ANIMATED AMBULANCE MARKER
+    if (isDispatching && dispatchRoute.length > 0) {
+      // Draw actual road line
+      const roadLine = window.L.polyline(dispatchRoute, {
+        color: '#10b981', // green
+        weight: 5,
+        opacity: 0.9,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }).addTo(map);
+
+      citizenRouteLineRef.current = roadLine;
+
+      // Draw moving ambulance
+      if (dispatchAmbulanceCoords) {
+        const ambIcon = window.L.divIcon({
+          className: 'custom-dispatch-ambulance-marker',
+          html: `
+            <div class="flex items-center justify-center w-10 h-10 rounded-full bg-red-600 border-2 border-white text-lg shadow-2xl animate-pulse shadow-red-950/60 ring-2 ring-red-500/30">
+              🚑
+            </div>
+          `,
+          iconSize: [40, 40],
+          iconAnchor: [20, 20]
+        });
+
+        const popupText = `
+          <div class="p-2 text-left w-48 font-sans">
+            <div class="flex items-center gap-1.5 mb-1 text-slate-100">
+              <strong class="text-xs font-bold font-mono">🚑 DISPATCHED: ${dispatchAmbulance.id}</strong>
+            </div>
+            <p class="text-[10px] text-slate-450 font-mono">Driver: ${dispatchAmbulance.driver}</p>
+            <div class="pt-1.5 mt-1.5 border-t border-slate-800 text-[10px] font-mono leading-relaxed">
+              ETA: <span class="text-emerald-400 font-bold">${dispatchEta} mins</span><br/>
+              Dist: <span class="text-slate-200 font-bold">${dispatchDistance.toFixed(1)} km</span>
+            </div>
+          </div>
+        `;
+
+        const ambMarker = window.L.marker(dispatchAmbulanceCoords, { icon: ambIcon })
+          .addTo(markersGroup)
+          .bindPopup(popupText);
+        
+        // Auto-open dispatch popup as it moves
+        ambMarker.openPopup();
+      }
+    }
+  }, [isDispatching, dispatchRoute, dispatchAmbulanceCoords, dispatchEta, dispatchDistance]);
+
 
   // Adjust Leaflet sizes when fullscreen expands or shrinks
   useEffect(() => {
-    if (mapInstanceRef.current) {
+    if (dispatcherMapRef.current) {
       setTimeout(() => {
-        mapInstanceRef.current.invalidateSize();
+        dispatcherMapRef.current.invalidateSize();
+      }, 150);
+    }
+    if (citizenMapRef.current) {
+      setTimeout(() => {
+        citizenMapRef.current.invalidateSize();
       }, 150);
     }
   }, [isFullscreenMap, viewMode, currentPortal]);
@@ -1382,7 +1514,7 @@ export default function App() {
                   )}
 
                   <div 
-                    id="leaflet-map" 
+                    id="citizen-map" 
                     className="w-full h-full rounded-3xl border border-slate-800 shadow-2xl overflow-hidden"
                   ></div>
                 </div>
@@ -1849,7 +1981,7 @@ export default function App() {
 
                 {/* Leaflet map container mount */}
                 <div 
-                  id="leaflet-map" 
+                  id="dispatcher-map" 
                   className="w-full h-full rounded-3xl border border-slate-800 shadow-2xl overflow-hidden"
                 ></div>
               </div>
@@ -1887,8 +2019,8 @@ export default function App() {
                           onClick={() => {
                             setSelectedFacility(f);
                             playBeep(480, 0.05);
-                            if (mapInstanceRef.current) {
-                              mapInstanceRef.current.setView([f.lat, f.lng], 15);
+                            if (dispatcherMapRef.current) {
+                              dispatcherMapRef.current.setView([f.lat, f.lng], 15);
                             }
                           }}
                           className={`relative bg-slate-900/60 border rounded-2xl p-4 sm:p-5 transition-all duration-300 hover:shadow-xl hover:translate-y-[-2px] cursor-pointer text-left ${
